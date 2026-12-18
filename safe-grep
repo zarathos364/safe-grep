@@ -1,0 +1,293 @@
+#!/bin/bash
+#
+# safe-grep is a hardened, deny-by-default ripgrep wrapper. OpenCode's built-in
+# grep checks permissions against the search pattern, not the matched file path
+# (anomalyco/opencode#17073), so path-based allow/deny never fires for it.
+# safe-grep enforces a declarative, fail-closed policy instead. See SECURITY.md
+# and README.md.
+#
+# How it enforces the policy (threat model and full detail in SECURITY.md):
+#   - every path argument is resolved with realpath and must live under an
+#     approved root; symlinks are resolved before the check.
+#   - the ripgrep command is hardened. Ignore files are disabled and hidden
+#     files are never searched. The built-in secret baseline is re-applied
+#     after every other glob so it always wins. The pattern is passed with -e,
+#     so a pattern like -uu is inert. Output is capped.
+#   - when bubblewrap (bwrap) is on PATH, ripgrep runs in a sandbox with
+#     read-only binds of the approved roots only, so forbidden directories
+#     are invisible, not merely filtered. Without bwrap, the checks above
+#     still apply.
+#
+# Fail-closed: a missing, unreadable, or empty policy denies everything.
+
+set -euo pipefail
+
+PROG="${0##*/}"
+DEFAULT_POLICY_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/safe-grep"
+POLICY_FILE="${SAFE_GREP_POLICY:-$DEFAULT_POLICY_DIR/policy.conf}"
+
+# Output caps. Keep agent context bounded; override via environment.
+MAX_COUNT="${SAFE_GREP_MAX_COUNT:-200}"
+MAX_COLUMNS="${SAFE_GREP_MAX_COLUMNS:-200}"
+
+# Built-in secret baseline (compiled in; the policy CANNOT remove these).
+# Negative ripgrep globs, applied after the policy allow-globs so they win.
+SECRET_EXCLUDES=(
+  '!.env' '!.env.*'
+  '!*.pem' '!*.key' '!*.p12' '!*.pfx'
+  '!id_rsa*' '!id_ed25519*'
+  '!.npmrc' '!.netrc' '!.pypirc'
+  '!.git-credentials' '!credentials.json' '!secrets.yaml'
+)
+
+readonly MAX_COUNT MAX_COLUMNS
+readonly SECRET_EXCLUDES
+
+# Populated by load_policy / resolve_roots; not constants.
+ROOTS=()
+TYPES=()
+RESOLVED_ROOTS=()
+
+#######################################
+# CHECK BINS
+#######################################
+if ! RG_BIN="$(command -v rg)"; then
+  printf '%s: ripgrep (rg) not found on PATH\n' "$PROG" >&2
+  exit 1
+fi
+
+if command -v bwrap >/dev/null 2>&1; then HAVE_BWRAP=1; else HAVE_BWRAP=0; fi
+
+#######################################
+# Print a fail-closed error to stderr and exit.
+# Globals:
+#   PROG
+# Arguments:
+#   $@: message words
+# Outputs:
+#   Writes "PROG: message" to stderr.
+# Returns:
+#   Exits with status 1.
+#######################################
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+#######################################
+# Print usage text.
+# Globals:
+#   PROG
+#   POLICY_FILE
+# Outputs:
+#   Writes usage to stdout.
+#######################################
+usage() {
+  printf 'usage: %s <PATTERN> [PATH...]\n' "$PROG"
+  printf '       policy: %s\n' "$POLICY_FILE"
+}
+
+#######################################
+# Expand a leading ~ to $HOME. Policy files are data, never sourced/evaled,
+# so a ~ stored in one is literal. The quoted-tilde case patterns below are
+# intentional literal matches; SC2088's "use $HOME" hint does not apply.
+# Arguments:
+#   $1: path that may start with ~
+# Outputs:
+#   Writes the expanded path to stdout.
+#######################################
+# shellcheck disable=SC2088
+expand_home() {
+  case "$1" in
+    '~')   printf '%s\n' "$HOME" ;;
+    '~/'*) printf '%s\n' "$HOME${1:1}" ;;
+    *)     printf '%s\n' "$1" ;;
+  esac
+}
+
+#######################################
+# Force a ripgrep glob to match at any depth. A glob without a slash matches
+# the file name only in some ripgrep versions; a leading **/ makes the depth
+# behavior explicit and uniform. A leading '!' (negation) is preserved.
+# Arguments:
+#   $1: glob, may start with '!'
+# Outputs:
+#   Writes the normalized glob to stdout.
+#######################################
+normalize_glob() {
+  local glob="$1" neg=""
+  case "$glob" in '!'*) neg="!"; glob="${glob#!}" ;; esac
+  case "$glob" in
+    */*) printf '%s\n' "$neg$glob" ;;
+    *)   printf '%s\n' "${neg}**/$glob" ;;
+  esac
+}
+
+#######################################
+# Load the policy into ROOTS[] and TYPES[]. Fail-closed on any problem.
+# Globals:
+#   POLICY_FILE
+#   ROOTS   (appended)
+#   TYPES   (appended)
+# Returns:
+#   0 on success; exits 1 if the policy is missing, unreadable, or empty.
+#######################################
+load_policy() {
+  [[ -f "$POLICY_FILE" && -r "$POLICY_FILE" ]] \
+    || die "policy unreadable: $POLICY_FILE (denying all)"
+
+  local line key value
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"                            # strip comments
+    [[ -z "${line//[[:space:]]/}" ]] && continue  # skip blank lines
+    read -r key value <<< "$line"
+    [[ -n "$key" && -n "$value" ]] || continue
+    case "$key" in
+      root)  ROOTS+=("$(expand_home "$value")") ;;
+      allow) TYPES+=("$value") ;;
+    esac
+  done < "$POLICY_FILE"
+
+  (( ${#ROOTS[@]} )) || die "policy has no 'root' entries (denying all)"
+  (( ${#TYPES[@]} )) || die "policy has no 'allow' entries (denying all)"
+}
+
+#######################################
+# Resolve every root once, so comparisons are against real paths.
+# Globals:
+#   ROOTS          (read)
+#   RESOLVED_ROOTS (appended)
+# Returns:
+#   0 on success; exits 1 if a root cannot be resolved.
+#######################################
+resolve_roots() {
+  local root resolved_root
+  for root in "${ROOTS[@]}"; do
+    resolved_root="$(realpath -- "$root" 2>/dev/null)" \
+      || die "cannot resolve root: $root"
+    RESOLVED_ROOTS+=("$resolved_root")
+  done
+}
+
+#######################################
+# True if $1 (already resolved) equals a root or lives inside it.
+# Globals:
+#   RESOLVED_ROOTS
+# Arguments:
+#   $1: resolved path to test
+# Returns:
+#   0 if under a root, 1 otherwise.
+#######################################
+path_under_root() {
+  local target="$1" root
+  for root in "${RESOLVED_ROOTS[@]}"; do
+    [[ "$target" == "$root" || "$target" == "$root/"* ]] && return 0
+  done
+  return 1
+}
+
+#######################################
+# Run a command inside a minimal bubblewrap sandbox. Only the system runtime
+# dirs and the approved roots are visible. Best-effort; requires bwrap on PATH.
+# Globals:
+#   RESOLVED_ROOTS
+# Arguments:
+#   $@: command and arguments to run inside the sandbox
+#######################################
+run_in_bwrap() {
+  local -a binds=( --ro-bind /usr /usr )
+  local dir
+  for dir in /bin /sbin /lib /lib64; do
+    [[ -d "$dir" ]] && binds+=( --ro-bind "$dir" "$dir" )
+  done
+  # Make the ripgrep binary reachable inside the sandbox.
+  local rg_dir="${RG_BIN%/*}"
+  binds+=( --ro-bind "$rg_dir" "$rg_dir" )
+  # Approved roots, read-only.
+  local root
+  for root in "${RESOLVED_ROOTS[@]}"; do
+    binds+=( --ro-bind "$root" "$root" )
+  done
+  bwrap "${binds[@]}" --dev /dev --proc /proc -- "$@"
+}
+
+#######################################
+# Build and run the hardened ripgrep command for an already-validated pattern
+# and path list.
+# Globals:
+#   TYPES
+#   SECRET_EXCLUDES
+#   MAX_COUNT
+#   MAX_COLUMNS
+# Arguments:
+#   $1: search pattern; $@: resolved search paths
+#######################################
+run_search() {
+  local pattern="$1"; shift
+  local -a paths=( "$@" )
+
+  local -a args=( --no-ignore )   # disable .gitignore/.ignore for predictable results
+  local file_type exclude_glob
+  for file_type in "${TYPES[@]}"; do                # policy allow-list (positive)
+    args+=( --glob "$(normalize_glob "$file_type")" )
+  done
+  # Not passing --hidden is not enough. A positive --glob re-includes hidden
+  # files (ripgrep 14.1.1). This negative glob sits after the allow-list and
+  # wins, so dotfiles stay out.
+  args+=( --glob '!**/.*' )
+  for exclude_glob in "${SECRET_EXCLUDES[@]}"; do   # secret baseline (last, wins)
+    args+=( --glob "$(normalize_glob "$exclude_glob")" )
+  done
+  args+=( --max-count "$MAX_COUNT" --max-columns "$MAX_COLUMNS" )
+  args+=( -e "$pattern" )                           # -e keeps -uu-style inert
+  args+=( "${paths[@]}" )
+
+  if (( HAVE_BWRAP )); then
+    run_in_bwrap rg "${args[@]}"
+  else
+    rg "${args[@]}"
+  fi
+}
+
+#######################################
+# Parse arguments, load the policy, confine every path to an approved root,
+# and run the search.
+# Globals:
+#   ROOTS
+#   TYPES
+#   RESOLVED_ROOTS
+# Arguments:
+#   $@: <PATTERN> [PATH...]
+#######################################
+main() {
+  (( $# >= 1 )) || { usage >&2; exit 2; }
+  case "$1" in -h|--help) usage; exit 0 ;; esac
+  # A leading -- ends option parsing, so patterns like -h stay searchable.
+  [[ "$1" == "--" ]] && shift
+  (( $# >= 1 )) || { usage >&2; exit 2; }
+
+  local pattern="$1"; shift
+  local -a given_paths=( "$@" )
+
+  load_policy
+  resolve_roots
+
+  # Search targets: explicit paths, or every approved root.
+  local -a search_paths=()
+  if (( ${#given_paths[@]} )); then
+    search_paths=( "${given_paths[@]}" )
+  else
+    search_paths=( "${RESOLVED_ROOTS[@]}" )
+  fi
+
+  # Resolve and confine every path before anything is searched.
+  local -a resolved_paths=()
+  local path resolved
+  for path in "${search_paths[@]}"; do
+    resolved="$(realpath -- "$path")" || die "path not resolvable: $path"
+    path_under_root "$resolved" \
+      || die "path outside approved roots: $path (resolved: $resolved)"
+    resolved_paths+=( "$resolved" )
+  done
+
+  run_search "$pattern" "${resolved_paths[@]}"
+}
+
+main "$@"

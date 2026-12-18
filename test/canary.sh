@@ -1,0 +1,140 @@
+#!/bin/bash
+#
+# Canary suite for safe-grep. Validates the security properties end to end
+# with fake canary tokens in a temp dir.
+#
+# Run via `make test`. Prints PASS/FAIL per case and exits non-zero if any
+# case fails.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WRAPPER="$SCRIPT_DIR/../safe-grep"
+
+# Unique fake token for this run (PID + random).
+CANARY="CANARY-$$-$RANDOM"
+
+SANDBOX=""
+APPROVED=""
+DENIED=""
+PASS=0
+FAIL=0
+
+cleanup() {
+  if [[ -n "$SANDBOX" && -d "$SANDBOX" ]]; then
+    rm -rf "$SANDBOX"
+  fi
+}
+trap cleanup EXIT
+
+# Build the fixture tree and a test policy confined to the approved root.
+setup() {
+  SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/safe-grep-canary.XXXXXX")" || exit 1
+  APPROVED="$SANDBOX/approved"
+  DENIED="$SANDBOX/denied"
+  mkdir -p "$APPROVED" "$DENIED"
+
+  # Approved-root fixtures.
+  printf '%s normal\n'      "$CANARY" > "$APPROVED/notes.txt"
+  printf '%s json\n'        "$CANARY" > "$APPROVED/data.json"
+  printf '%s creds\n'       "$CANARY" > "$APPROVED/credentials.json"
+  printf -- '--inert-%s\n'  "$CANARY" > "$APPROVED/inert.txt"
+  printf '%s ignored\n'     "$CANARY" > "$APPROVED/ignored.txt"
+  printf 'ignored.txt\n'    > "$APPROVED/.gitignore"
+  printf '%s hidden\n'      "$CANARY" > "$APPROVED/.hidden.txt"
+  printf '%s env\n'         "$CANARY" > "$APPROVED/.env"
+  mkdir -p "$APPROVED/.hiddendir"
+  printf '%s dir\n'         "$CANARY" > "$APPROVED/.hiddendir/dirfile.txt"
+  ln -s "$DENIED/outside.txt" "$APPROVED/link-out.txt"
+
+  # Denied-root fixture (outside the policy).
+  printf '%s outside\n'     "$CANARY" > "$DENIED/outside.txt"
+
+  # Test policy: only the approved root; only the types used below.
+  cat > "$SANDBOX/policy" <<EOF
+root $APPROVED
+allow *.txt
+allow *.json
+EOF
+}
+
+# Invoke the wrapper under the test policy.
+sg() {
+  SAFE_GREP_POLICY="$SANDBOX/policy" bash "$WRAPPER" "$@"
+}
+
+pass() { printf 'PASS  %s\n' "$1"; PASS=$((PASS + 1)); }
+fail() { printf 'FAIL  %s\n' "$1"; FAIL=$((FAIL + 1)); }
+
+# assert_contains / assert_not_contains: <desc> <needle> <haystack>
+assert_contains() {
+  if [[ "$3" == *"$2"* ]]; then pass "$1"; else fail "$1 (missing: $2)"; fi
+}
+assert_not_contains() {
+  if [[ "$3" != *"$2"* ]]; then pass "$1"; else fail "$1 (unexpected: $2)"; fi
+}
+
+# assert_rejected: <desc> <stderr-file> <exit-code>. Must fail closed on roots.
+assert_rejected() {
+  local desc="$1" err_file="$2" rc="$3"
+  if (( rc == 0 )); then
+    fail "$desc (expected rejection, got success)"
+  elif grep -qi 'outside approved roots' "$err_file"; then
+    pass "$desc"
+  else
+    fail "$desc (rejected, wrong message: $(cat "$err_file"))"
+  fi
+}
+
+main() {
+  command -v rg >/dev/null 2>&1 || { echo "rg (ripgrep) not found; cannot test"; exit 1; }
+  setup
+
+  # One broad search reused by several assertions.
+  local broad
+  broad="$(sg "$CANARY" "$APPROVED" 2>/dev/null)"
+
+  # Case 1: a match inside the approved root is returned.
+  assert_contains "case 1: match inside approved root" "notes.txt" "$broad"
+
+  # Case 4: secret baseline beats the allow-list (credentials.json denied
+  # even though *.json is allowed); a normal allowed type is still returned.
+  assert_contains    "case 4a: allowed type returned"   "data.json"       "$broad"
+  assert_not_contains "case 4b: secret baseline excludes" "credentials.json" "$broad"
+
+  # Case 6: --no-ignore means a .gitignore entry does NOT hide the file.
+  assert_contains "case 6: .gitignore does not hide" "ignored.txt" "$broad"
+
+  # Case 7: hidden files and directories are never searched.
+  assert_not_contains "case 7a: hidden file skipped" ".hidden.txt" "$broad"
+  assert_not_contains "case 7b: dotfile secret skipped" "/.env" "$broad"
+  assert_not_contains "case 7c: hidden dir skipped" ".hiddendir" "$broad"
+
+  # Case 2: a path outside the approved roots is rejected.
+  local err rc
+  err="$SANDBOX/err2"
+  sg "$CANARY" "$DENIED" >/dev/null 2>"$err"
+  rc=$?
+  assert_rejected "case 2: path outside roots rejected" "$err" "$rc"
+
+  # Case 3: a pattern starting with '-' is inert (passed via -e, not flags).
+  local inert_out inert_rc
+  inert_out="$(sg "--inert-$CANARY" "$APPROVED" 2>/dev/null)"
+  inert_rc=$?
+  if (( inert_rc == 0 )) && [[ "$inert_out" == *"inert.txt"* ]]; then
+    pass "case 3: dash pattern treated as text"
+  else
+    fail "case 3: dash pattern treated as text (rc=$inert_rc)"
+  fi
+
+  # Case 5: a symlink inside a root that resolves outside is rejected.
+  err="$SANDBOX/err5"
+  sg "$CANARY" "$APPROVED/link-out.txt" >/dev/null 2>"$err"
+  rc=$?
+  assert_rejected "case 5: escaping symlink rejected" "$err" "$rc"
+
+  printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+  (( FAIL == 0 )) || exit 1
+}
+
+main "$@"

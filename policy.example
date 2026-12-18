@@ -1,0 +1,36 @@
+# safe-grep policy: deny-by-default
+#
+# Copy to ~/.config/safe-grep/policy.conf and edit. safe-grep reads that path
+# (override with $SAFE_GREP_POLICY).
+#
+# Contract:
+#   - Nothing is searchable unless it is explicitly allowed below.
+#   - If this file is missing, unreadable, or defines no roots / no allowed
+#     file types, safe-grep denies everything (fail-closed).
+#   - Lines are `key value`. Blank lines and `#` comments are ignored.
+#   - safe-grep also enforces a built-in secret baseline (compiled into the
+#     wrapper, NOT removable from this file) that always excludes
+#     credential-like files, even when an `allow` glob would match them.
+#
+# Keys:
+#   root  <path>   An approved root. Search is denied outside these paths.
+#                  This is the hard boundary; keep roots narrow and specific.
+#                  A leading ~ is expanded to $HOME.
+#   allow <glob>   An approved file-type glob, matched against file names at
+#                  any depth. A file is only searched if its name matches one
+#                  of these. This is the list you use to demarcate what the
+#                  agent may read.
+
+# Approved roots (the hard boundary)
+# Add only the directories the agent must search; everything else is denied.
+# Replace with your own paths before use.
+root ~/projects
+
+# Allowed file types (deny-by-default allow-list)
+# Add a type only when the work requires it. Everything else is denied.
+allow *.ts
+allow *.tsx
+allow *.js
+allow *.jsx
+allow *.md
+allow *.json
