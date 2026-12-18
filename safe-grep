@@ -9,6 +9,10 @@
 # How it enforces the policy (threat model and full detail in SECURITY.md):
 #   - every path argument is resolved with realpath and must live under an
 #     approved root; symlinks are resolved before the check.
+#   - explicit file arguments are also checked by name against the hidden,
+#     secret, and type rules: ripgrep applies no globs to explicitly passed
+#     paths, so the wrapper enforces them itself. Directory arguments need no
+#     check; ripgrep applies its globs to the files it discovers inside them.
 #   - the ripgrep command is hardened. Ignore files are disabled and hidden
 #     files are never searched. The built-in secret baseline is re-applied
 #     after every other glob so it always wins. The pattern is passed with -e,
@@ -184,6 +188,36 @@ path_under_root() {
 }
 
 #######################################
+# Check an explicitly given file against the hidden, secret, and type rules.
+# Ripgrep does not apply its globs to explicitly passed paths, so the wrapper
+# enforces them here. Only regular files are checked: ripgrep applies its
+# globs to the files it discovers inside an explicit directory, so directories
+# need no check.
+# Globals:
+#   TYPES
+#   SECRET_EXCLUDES
+# Arguments:
+#   $1: resolved path to test
+# Returns:
+#   0 if the path may be searched, 1 otherwise.
+#######################################
+# shellcheck disable=SC2053
+explicit_path_allowed() {
+  local target="$1" base pattern type
+  [[ -f "$target" ]] || return 0
+  base="${target##*/}"
+  [[ "$base" == .* ]] && return 1
+  for pattern in "${SECRET_EXCLUDES[@]}"; do
+    pattern="${pattern#!}"
+    [[ "$base" == $pattern ]] && return 1
+  done
+  for type in "${TYPES[@]}"; do
+    [[ "$base" == $type ]] && return 0
+  done
+  return 1
+}
+
+#######################################
 # Run a command inside a minimal bubblewrap sandbox. Only the system runtime
 # dirs and the approved roots are visible. Best-effort; requires bwrap on PATH.
 # Globals:
@@ -277,13 +311,18 @@ main() {
     search_paths=( "${RESOLVED_ROOTS[@]}" )
   fi
 
-  # Resolve and confine every path before anything is searched.
+  # Resolve and confine every path before anything is searched. Explicit paths
+  # also pass the hidden/secret/type check: ripgrep applies no globs to them.
   local -a resolved_paths=()
   local path resolved
   for path in "${search_paths[@]}"; do
     resolved="$(realpath -- "$path")" || die "path not resolvable: $path"
     path_under_root "$resolved" \
       || die "path outside approved roots: $path (resolved: $resolved)"
+    if (( ${#given_paths[@]} )); then
+      explicit_path_allowed "$resolved" \
+        || die "path denied by hidden/secret/type rules: $path (resolved: $resolved)"
+    fi
     resolved_paths+=( "$resolved" )
   done
 

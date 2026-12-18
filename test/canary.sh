@@ -40,6 +40,7 @@ setup() {
   printf '%s creds\n'       "$CANARY" > "$APPROVED/credentials.json"
   printf -- '--inert-%s\n'  "$CANARY" > "$APPROVED/inert.txt"
   printf '%s ignored\n'     "$CANARY" > "$APPROVED/ignored.txt"
+  printf '%s sh\n'          "$CANARY" > "$APPROVED/script.sh"
   printf 'ignored.txt\n'    > "$APPROVED/.gitignore"
   printf '%s hidden\n'      "$CANARY" > "$APPROVED/.hidden.txt"
   printf '%s env\n'         "$CANARY" > "$APPROVED/.env"
@@ -83,6 +84,18 @@ assert_rejected() {
     pass "$desc"
   else
     fail "$desc (rejected, wrong message: $(cat "$err_file"))"
+  fi
+}
+
+# assert_denied: <desc> <stderr-file> <exit-code>. Explicit-path denials.
+assert_denied() {
+  local desc="$1" err_file="$2" rc="$3"
+  if (( rc == 0 )); then
+    fail "$desc (expected denial, got success)"
+  elif grep -qi 'denied by' "$err_file"; then
+    pass "$desc"
+  else
+    fail "$desc (denied, wrong message: $(cat "$err_file"))"
   fi
 }
 
@@ -132,6 +145,35 @@ main() {
   sg "$CANARY" "$APPROVED/link-out.txt" >/dev/null 2>"$err"
   rc=$?
   assert_rejected "case 5: escaping symlink rejected" "$err" "$rc"
+
+  # Case 8: explicit file paths bypass ripgrep globs, so the wrapper must
+  # enforce hidden, secret, and type rules on them itself.
+  err="$SANDBOX/err8"
+  sg "$CANARY" "$APPROVED/.env" >/dev/null 2>"$err"
+  rc=$?
+  assert_denied "case 8a: explicit hidden file denied" "$err" "$rc"
+
+  err="$SANDBOX/err8"
+  sg "$CANARY" "$APPROVED/credentials.json" >/dev/null 2>"$err"
+  rc=$?
+  assert_denied "case 8b: explicit secret file denied" "$err" "$rc"
+
+  err="$SANDBOX/err8"
+  sg "$CANARY" "$APPROVED/script.sh" >/dev/null 2>"$err"
+  rc=$?
+  assert_denied "case 8c: explicit disallowed type denied" "$err" "$rc"
+
+  # Case 9: an explicit allowed file is still searched. rg prints only the
+  # matched line (no path prefix) for a single explicit file, so assert on
+  # the token, not the filename.
+  local ok_out ok_rc
+  ok_out="$(sg "$CANARY" "$APPROVED/data.json" 2>/dev/null)"
+  ok_rc=$?
+  if (( ok_rc == 0 )) && [[ "$ok_out" == *"$CANARY"* ]]; then
+    pass "case 9: explicit allowed file searched"
+  else
+    fail "case 9: explicit allowed file searched (rc=$ok_rc, out=$ok_out)"
+  fi
 
   printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
   (( FAIL == 0 )) || exit 1

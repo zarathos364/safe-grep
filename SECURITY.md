@@ -49,6 +49,13 @@ must live under an approved root from the policy, after resolution. A path,
 or a symlink inside a root, that resolves outside is rejected. Nothing is
 searched until every path passes this check.
 
+Explicit file arguments are additionally checked by name against the
+hidden-file rule, the secret baseline, and the type allow-list. Ripgrep
+applies no globs to explicitly passed paths, so without this check
+`safe-grep <pattern> .env` would search the file the baseline excludes.
+Directory arguments need no name check: ripgrep applies its globs to the
+files it discovers inside them.
+
 ### Layer 3: command hardening
 
 Globs are ordered so the most restrictive rule wins; ripgrep honors the last
