@@ -18,5 +18,7 @@ test:
 
 lint:
 	shellcheck safe-grep test/canary.sh
+	bash -n safe-grep
+	bash -n test/canary.sh
 
 .PHONY: all install uninstall test lint
