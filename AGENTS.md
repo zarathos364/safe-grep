@@ -8,6 +8,11 @@ Guidance for AI agents modifying this repository. Readers who only want to
 - Glob order is the security mechanism: policy allow-list first, then
   `!**/.*`, then the secret baseline last. Ripgrep honors the last matching
   glob; reordering silently re-opens hidden files or secrets.
+- Ignore files are not a filter layer. A positive `--glob` (the type
+  allow-list) is a ripgrep whitelist that overrides all ignore logic,
+  `.gitignore` included. safe-grep therefore runs `--no-ignore`, and the
+  allow-list, hidden, and secret globs are the only filters. Do not add
+  `.gitignore` support; it cannot coexist with the positive-glob allow-list.
 - Every failure path denies. New code must fail closed: missing policy,
   unreadable path, unresolvable root. Never fall through to "search anyway".
 - Exit codes are a contract: 0 search OK, 1 denial, 2 usage error.
