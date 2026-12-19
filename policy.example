@@ -20,6 +20,11 @@
 #                  any depth. A file is only searched if its name matches one
 #                  of these. This is the list you use to demarcate what the
 #                  agent may read.
+#
+# Optional keys (sensible defaults; the agent cannot change any of them):
+#   max_count <n>  Per-file match cap (default 200). Positive integer. The
+#                  policy may tighten it, not remove it.
+#   max_columns <n> Max line width before truncation (default 200).
 
 # Approved roots (the hard boundary)
 # Add only the directories the agent must search; everything else is denied.

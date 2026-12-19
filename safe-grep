@@ -10,13 +10,10 @@
 #   - every path argument is resolved with realpath and must live under an
 #     approved root; symlinks are resolved before the check.
 #   - explicit file arguments are also checked by name against the hidden,
-#     secret, and type rules: ripgrep applies no globs to explicitly passed
-#     paths, so the wrapper enforces them itself. Directory arguments need no
-#     check; ripgrep applies its globs to the files it discovers inside them.
+#     secret, and type rules.
 #   - the ripgrep command is hardened. Ignore files are disabled and hidden
-#     files are never searched. The built-in secret baseline is re-applied
-#     after every other glob so it always wins. The pattern is passed with -e,
-#     so a pattern like -uu is inert. Output is capped.
+#     files are never searched. The built-in secret baseline excludes
+#     credential-like names. The pattern is passed with -e. Output is capped.
 #   - when bubblewrap (bwrap) is on PATH, ripgrep runs in a sandbox with
 #     read-only binds of the approved roots only, so forbidden directories
 #     are invisible, not merely filtered. Without bwrap, the checks above
@@ -30,12 +27,14 @@ PROG="${0##*/}"
 DEFAULT_POLICY_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/safe-grep"
 POLICY_FILE="${SAFE_GREP_POLICY:-$DEFAULT_POLICY_DIR/policy.conf}"
 
-# Output caps. Keep agent context bounded; override via environment.
-MAX_COUNT="${SAFE_GREP_MAX_COUNT:-200}"
-MAX_COLUMNS="${SAFE_GREP_MAX_COLUMNS:-200}"
+# Output caps. Compiled-in defaults keep agent context bounded. The policy may
+# tighten them via the max_count / max_columns keys; no environment override
+# exists, so the agent cannot inflate its own cap.
+MAX_COUNT=200
+MAX_COLUMNS=200
 
 # Built-in secret baseline (compiled in; the policy CANNOT remove these).
-# Negative ripgrep globs, applied after the policy allow-globs so they win.
+# Negative ripgrep globs.
 SECRET_EXCLUDES=(
   '!.env' '!.env.*'
   '!*.pem' '!*.key' '!*.p12' '!*.pfx'
@@ -44,7 +43,6 @@ SECRET_EXCLUDES=(
   '!.git-credentials' '!credentials.json' '!secrets.yaml'
 )
 
-readonly MAX_COUNT MAX_COLUMNS
 readonly SECRET_EXCLUDES
 
 # Populated by load_policy / resolve_roots; not constants.
@@ -125,11 +123,27 @@ normalize_glob() {
 }
 
 #######################################
-# Load the policy into ROOTS[] and TYPES[]. Fail-closed on any problem.
+# Fail closed unless $2 is a positive integer. Used for policy output caps.
+# Arguments:
+#   $1: key name (for the error message)
+#   $2: value to validate
+# Returns:
+#   Exits 1 if the value is not a positive integer.
+#######################################
+require_positive_int() {
+  [[ "$2" =~ ^[1-9][0-9]*$ ]] \
+    || die "invalid $1 in policy: $2 (expected a positive integer)"
+}
+
+#######################################
+# Load the policy into ROOTS[], TYPES[], MAX_COUNT, and MAX_COLUMNS.
+# Fail-closed on any problem.
 # Globals:
 #   POLICY_FILE
-#   ROOTS   (appended)
-#   TYPES   (appended)
+#   ROOTS       (appended)
+#   TYPES       (appended)
+#   MAX_COUNT   (set from max_count key)
+#   MAX_COLUMNS (set from max_columns key)
 # Returns:
 #   0 on success; exits 1 if the policy is missing, unreadable, or empty.
 #######################################
@@ -144,8 +158,10 @@ load_policy() {
     read -r key value <<< "$line"
     [[ -n "$key" && -n "$value" ]] || continue
     case "$key" in
-      root)  ROOTS+=("$(expand_home "$value")") ;;
-      allow) TYPES+=("$value") ;;
+      root)        ROOTS+=("$(expand_home "$value")") ;;
+      allow)       TYPES+=("$value") ;;
+      max_count)   require_positive_int max_count "$value"; MAX_COUNT="$value" ;;
+      max_columns) require_positive_int max_columns "$value"; MAX_COLUMNS="$value" ;;
     esac
   done < "$POLICY_FILE"
 
@@ -257,7 +273,9 @@ run_search() {
   local pattern="$1"; shift
   local -a paths=( "$@" )
 
-  local -a args=( --no-ignore )   # disable .gitignore/.ignore for predictable results
+  # Ignore files are disabled, so results depend only on the policy allow-list
+  # and the globs below.
+  local -a args=( --no-ignore )
   local file_type exclude_glob
   for file_type in "${TYPES[@]}"; do                # policy allow-list (positive)
     args+=( --glob "$(normalize_glob "$file_type")" )
@@ -312,7 +330,7 @@ main() {
   fi
 
   # Resolve and confine every path before anything is searched. Explicit paths
-  # also pass the hidden/secret/type check: ripgrep applies no globs to them.
+  # also pass the hidden/secret/type check.
   local -a resolved_paths=()
   local path resolved
   for path in "${search_paths[@]}"; do

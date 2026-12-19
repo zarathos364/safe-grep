@@ -48,6 +48,12 @@ setup() {
   printf '%s dir\n'         "$CANARY" > "$APPROVED/.hiddendir/dirfile.txt"
   ln -s "$DENIED/outside.txt" "$APPROVED/link-out.txt"
 
+  # Multi-line file for the max_count cap test.
+  local i
+  for i in 1 2 3 4 5; do
+    printf '%s line %s\n' "$CANARY" "$i" >> "$APPROVED/many.txt"
+  done
+
   # Denied-root fixture (outside the policy).
   printf '%s outside\n'     "$CANARY" > "$DENIED/outside.txt"
 
@@ -57,11 +63,29 @@ root $APPROVED
 allow *.txt
 allow *.json
 EOF
+
+  # Policy variant for the max_count tests.
+  cat > "$SANDBOX/policy-maxcount" <<EOF
+root $APPROVED
+allow *.txt
+max_count 2
+EOF
+  cat > "$SANDBOX/policy-badmax" <<EOF
+root $APPROVED
+allow *.txt
+max_count abc
+EOF
 }
 
-# Invoke the wrapper under the test policy.
+# Invoke the wrapper under a specific policy file.
+sg_policy() {
+  local pol="$1"; shift
+  SAFE_GREP_POLICY="$pol" bash "$WRAPPER" "$@"
+}
+
+# Invoke the wrapper under the default test policy.
 sg() {
-  SAFE_GREP_POLICY="$SANDBOX/policy" bash "$WRAPPER" "$@"
+  sg_policy "$SANDBOX/policy" "$@"
 }
 
 pass() { printf 'PASS  %s\n' "$1"; PASS=$((PASS + 1)); }
@@ -96,6 +120,19 @@ assert_denied() {
     pass "$desc"
   else
     fail "$desc (denied, wrong message: $(cat "$err_file"))"
+  fi
+}
+
+# assert_fails_with: <desc> <stderr-file> <exit-code> <message-fragment>.
+# The command must fail closed with a message containing the fragment.
+assert_fails_with() {
+  local desc="$1" err_file="$2" rc="$3" frag="$4"
+  if (( rc == 0 )); then
+    fail "$desc (expected failure, got success)"
+  elif grep -qi "$frag" "$err_file"; then
+    pass "$desc"
+  else
+    fail "$desc (failed, wrong message: $(cat "$err_file"))"
   fi
 }
 
@@ -174,6 +211,23 @@ main() {
   else
     fail "case 9: explicit allowed file searched (rc=$ok_rc, out=$ok_out)"
   fi
+
+  # Case 10: the max_count policy cap limits matches, and an invalid value
+  # fails closed.
+  local mc_out mc_rc mc_lines
+  mc_out="$(sg_policy "$SANDBOX/policy-maxcount" "$CANARY" "$APPROVED/many.txt" 2>/dev/null)"
+  mc_rc=$?
+  mc_lines="$(printf '%s\n' "$mc_out" | grep -c "$CANARY")"
+  if (( mc_rc == 0 )) && (( mc_lines == 2 )); then
+    pass "case 10a: max_count caps matches"
+  else
+    fail "case 10a: max_count caps matches (rc=$mc_rc lines=$mc_lines)"
+  fi
+
+  err="$SANDBOX/err-badmax"
+  sg_policy "$SANDBOX/policy-badmax" "$CANARY" "$APPROVED" >/dev/null 2>"$err"
+  rc=$?
+  assert_fails_with "case 10b: invalid max_count fails closed" "$err" "$rc" "invalid max_count"
 
   printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
   (( FAIL == 0 )) || exit 1
