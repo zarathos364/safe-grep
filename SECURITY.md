@@ -42,6 +42,15 @@ permission rules; raw `rg` and `grep` stay denied. This layer lives in the
 agent config (e.g. `~/.config/opencode/opencode.jsonc`), not in this script,
 which is why the code starts at layer 2.
 
+Layer 1 has one edge the wrapper cannot close by itself. It reads the policy
+path from `$SAFE_GREP_POLICY`, an override the canary suite needs, so the
+wrapper keeps it. An agent that can set environment variables could point it
+at a permissive policy it wrote and weaken confinement on purpose. Closing
+this edge is the harness's job: OpenCode's prefix-matching shell rules happen
+to block it, since `SAFE_GREP_POLICY=... safe-grep` does not match the allowed
+`safe-grep *` rule. Other harnesses may not, so deny `SAFE_GREP_POLICY=*` if
+your agent can set the environment.
+
 ### Layer 2: path confinement
 
 Every path argument is resolved with `realpath` (which follows symlinks) and
@@ -49,7 +58,7 @@ must live under an approved root from the policy, after resolution. A path,
 or a symlink inside a root, that resolves outside is rejected. Nothing is
 searched until every path passes this check.
 
-Explicit file arguments are additionally checked by name against the
+Explicit file arguments are also checked by name against the
 hidden-file rule, the secret baseline, and the type allow-list. Ripgrep
 applies no globs to explicitly passed paths, so without this check
 `safe-grep <pattern> .env` would search the file the baseline excludes.
@@ -75,7 +84,9 @@ Other hardening:
   ignore files.
 - The pattern is passed with `-e`, so `-uu` is inert text, not flags. Search
   paths are resolved to absolute, so neither can be misread as a flag.
-- Output is capped (`--max-count`, `--max-columns`).
+- Output is capped (`--max-count`, `--max-columns`). The caps default to 200
+  and the policy may tighten them (`max_count`, `max_columns`); there is no
+  environment override, so the agent cannot inflate its own cap.
 
 ### Layer 4: optional sandbox
 
@@ -95,9 +106,14 @@ deny-by-default: nothing is searchable unless explicitly allowed.
 - `root <path>`: an approved root; the hard boundary.
 - `allow <glob>`: an approved file type within the roots. Mandatory: with no
   `allow` entries, nothing is searchable.
+- `max_count <n>` / `max_columns <n>`: output caps (default 200). Positive
+  integers; the policy may tighten them, not remove them. An invalid value
+  fails closed.
 
 A missing, unreadable, or empty policy denies everything (fail-closed). The
-policy may narrow access but never widen it beyond the built-in baseline.
+policy may narrow access but never widen it beyond the built-in baseline. The
+caps are operator-controlled; there is no environment override, so the agent
+cannot change them.
 
 ### Built-in secret baseline
 
@@ -127,9 +143,5 @@ State these plainly; do not oversell safe-grep.
 
 ## Validation
 
-`test/canary.sh` exercises the properties above with fake canary tokens in a temp dir
-(never real secrets): a match inside an approved root, an
-out-of-root path rejected, an escaping symlink rejected, an inert dash
-pattern, the secret baseline overriding the allow-list, ignore-file
-independence, and hidden-file skipping. Run it with `make test`; re-run after
-any change to the wrapper or policy.
+`test/canary.sh` exercises the properties above with fake canary tokens. Run
+it with `make test`; re-run after any change to the wrapper or policy.

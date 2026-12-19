@@ -54,7 +54,7 @@ in a temp dir. Run it after any change to the wrapper or policy.
 > what it does not.
 
 > [!IMPORTANT]
-> Configure your harness (agent instructions, system prompt, or tool description)
+> Configure your agent (its instructions, system prompt, or tool description)
 > so the model knows safe-grep exists and uses it for searching instead of raw
 > grep. Deny-by-default only holds if the agent is told to go through it.
 
