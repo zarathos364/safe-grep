@@ -248,8 +248,7 @@ run_in_bwrap() {
     [[ -d "$dir" ]] && binds+=( --ro-bind "$dir" "$dir" )
   done
   # Make the ripgrep binary reachable inside the sandbox.
-  local rg_dir="${RG_BIN%/*}"
-  binds+=( --ro-bind "$rg_dir" "$rg_dir" )
+  binds+=( --ro-bind "$RG_BIN" "$RG_BIN" )
   # Approved roots, read-only.
   local root
   for root in "${RESOLVED_ROOTS[@]}"; do
