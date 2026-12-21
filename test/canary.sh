@@ -168,8 +168,9 @@ main() {
   assert_rejected "case 2: path outside roots rejected" "$err" "$rc"
 
   # Case 3: a pattern starting with '-' is inert (passed via -e, not flags).
+  # Flags are parsed, so a dash pattern needs a leading --.
   local inert_out inert_rc
-  inert_out="$(sg "--inert-$CANARY" "$APPROVED" 2>/dev/null)"
+  inert_out="$(sg -- "--inert-$CANARY" "$APPROVED" 2>/dev/null)"
   inert_rc=$?
   if (( inert_rc == 0 )) && [[ "$inert_out" == *"inert.txt"* ]]; then
     pass "case 3: dash pattern treated as text"
@@ -228,6 +229,37 @@ main() {
   sg_policy "$SANDBOX/policy-badmax" "$CANARY" "$APPROVED" >/dev/null 2>"$err"
   rc=$?
   assert_fails_with "case 10b: invalid max_count fails closed" "$err" "$rc" "invalid max_count"
+
+  # Case 11: safe ripgrep flags pass through; unsafe/unknown flags, invalid
+  # values, and long forms fail closed.
+  local flag_out flag_rc
+  flag_out="$(sg -i "canary" "$APPROVED/notes.txt" 2>/dev/null)"
+  flag_rc=$?
+  if (( flag_rc == 0 )) && [[ "$flag_out" == *"$CANARY"* ]]; then
+    pass "case 11a: -i matches case-insensitively"
+  else
+    fail "case 11a: -i matches case-insensitively (rc=$flag_rc out=$flag_out)"
+  fi
+
+  err="$SANDBOX/err-flag-unknown"
+  sg -g "$CANARY" "$APPROVED" >/dev/null 2>"$err"
+  rc=$?
+  assert_fails_with "case 11b: unsafe flag -g refused" "$err" "$rc" "invalid option"
+
+  err="$SANDBOX/err-flag-badval"
+  sg -C abc "$CANARY" "$APPROVED" >/dev/null 2>"$err"
+  rc=$?
+  assert_fails_with "case 11c: invalid -C value fails closed" "$err" "$rc" "invalid -C"
+
+  err="$SANDBOX/err-flag-long"
+  sg --ignore-case "$CANARY" "$APPROVED" >/dev/null 2>"$err"
+  rc=$?
+  assert_fails_with "case 11d: long-form flag refused" "$err" "$rc" "invalid option"
+
+  err="$SANDBOX/err-flag-long2"
+  sg -i --ignore-case "$CANARY" "$APPROVED" >/dev/null 2>"$err"
+  rc=$?
+  assert_fails_with "case 11e: long-form flag after a short flag refused" "$err" "$rc" "invalid option"
 
   printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
   (( FAIL == 0 )) || exit 1

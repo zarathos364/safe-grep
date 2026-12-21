@@ -28,8 +28,7 @@ DEFAULT_POLICY_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/safe-grep"
 POLICY_FILE="${SAFE_GREP_POLICY:-$DEFAULT_POLICY_DIR/policy.conf}"
 
 # Output caps. Compiled-in defaults keep agent context bounded. The policy may
-# tighten them via the max_count / max_columns keys; no environment override
-# exists, so the agent cannot inflate its own cap.
+# tighten them via the max_count / max_columns keys.
 MAX_COUNT=200
 MAX_COLUMNS=200
 
@@ -45,10 +44,11 @@ SECRET_EXCLUDES=(
 
 readonly SECRET_EXCLUDES
 
-# Populated by load_policy / resolve_roots; not constants.
+# Populated by load_policy / resolve_roots / main.
 ROOTS=()
 TYPES=()
 RESOLVED_ROOTS=()
+RG_FLAGS=()
 
 #######################################
 # CHECK BINS
@@ -61,17 +61,13 @@ fi
 if command -v bwrap >/dev/null 2>&1; then HAVE_BWRAP=1; else HAVE_BWRAP=0; fi
 
 #######################################
-# Print a fail-closed error to stderr and exit.
-# Globals:
-#   PROG
-# Arguments:
-#   $@: message words
-# Outputs:
-#   Writes "PROG: message" to stderr.
-# Returns:
-#   Exits with status 1.
+# UTILS
 #######################################
 die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+require_positive_int() {
+  [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "invalid $1: $2 (expected a positive integer)"
+}
 
 #######################################
 # Print usage text.
@@ -82,14 +78,33 @@ die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 #   Writes usage to stdout.
 #######################################
 usage() {
-  printf 'usage: %s <PATTERN> [PATH...]\n' "$PROG"
-  printf '       policy: %s\n' "$POLICY_FILE"
+  printf '%s\n' \
+    "Usage: $PROG [OPTIONS] PATTERN [PATH...]" \
+    "" \
+    "Hardened, deny-by-default ripgrep wrapper. Searches only the roots and" \
+    "file types approved in the policy; everything else is denied." \
+    "" \
+    "Options:" \
+    "  -i            ignore case" \
+    "  -F            fixed string, not a regex" \
+    "  -w            match whole words" \
+    "  -v            invert match" \
+    "  -U            multiline, match across lines" \
+    "  -C N          N context lines around matches" \
+    "  -A N          N lines after matches" \
+    "  -B N          N lines before matches" \
+    "  -j N          N worker threads" \
+    "" \
+    "Policy: $POLICY_FILE (override with \$SAFE_GREP_POLICY)" \
+    "Line numbers are always shown. Hidden, secret-named, and disallowed-type" \
+    "files are always excluded. A pattern starting with '-' needs a leading" \
+    "--, e.g. $PROG -- '-foo'."
 }
 
 #######################################
 # Expand a leading ~ to $HOME. Policy files are data, never sourced/evaled,
 # so a ~ stored in one is literal. The quoted-tilde case patterns below are
-# intentional literal matches; SC2088's "use $HOME" hint does not apply.
+# intentional literal matches
 # Arguments:
 #   $1: path that may start with ~
 # Outputs:
@@ -120,19 +135,6 @@ normalize_glob() {
     */*) printf '%s\n' "$neg$glob" ;;
     *)   printf '%s\n' "${neg}**/$glob" ;;
   esac
-}
-
-#######################################
-# Fail closed unless $2 is a positive integer. Used for policy output caps.
-# Arguments:
-#   $1: key name (for the error message)
-#   $2: value to validate
-# Returns:
-#   Exits 1 if the value is not a positive integer.
-#######################################
-require_positive_int() {
-  [[ "$2" =~ ^[1-9][0-9]*$ ]] \
-    || die "invalid $1 in policy: $2 (expected a positive integer)"
 }
 
 #######################################
@@ -265,6 +267,7 @@ run_in_bwrap() {
 #   SECRET_EXCLUDES
 #   MAX_COUNT
 #   MAX_COLUMNS
+#   RG_FLAGS
 # Arguments:
 #   $1: search pattern; $@: resolved search paths
 #######################################
@@ -274,21 +277,28 @@ run_search() {
 
   # Ignore files are disabled, so results depend only on the policy allow-list
   # and the globs below.
-  local -a args=( --no-ignore )
+  local -a args=( --no-ignore "${RG_FLAGS[@]}" )
+
   local file_type exclude_glob
   for file_type in "${TYPES[@]}"; do                # policy allow-list (positive)
     args+=( --glob "$(normalize_glob "$file_type")" )
   done
+
   # Not passing --hidden is not enough. A positive --glob re-includes hidden
   # files (ripgrep 14.1.1). This negative glob sits after the allow-list and
   # wins, so dotfiles stay out.
   args+=( --glob '!**/.*' )
+
   for exclude_glob in "${SECRET_EXCLUDES[@]}"; do   # secret baseline (last, wins)
     args+=( --glob "$(normalize_glob "$exclude_glob")" )
   done
-  args+=( --line-number --max-count "$MAX_COUNT" --max-columns "$MAX_COLUMNS" )
-  args+=( -e "$pattern" )                           # -e keeps -uu-style inert
-  args+=( "${paths[@]}" )
+
+  args+=(
+    --line-number
+    --max-count "$MAX_COUNT" --max-columns "$MAX_COLUMNS"
+    -e "$pattern"
+    "${paths[@]}"
+    )
 
   if (( HAVE_BWRAP )); then
     run_in_bwrap rg "${args[@]}"
@@ -304,16 +314,33 @@ run_search() {
 #   ROOTS
 #   TYPES
 #   RESOLVED_ROOTS
+#   RG_FLAGS
 # Arguments:
 #   $@: <PATTERN> [PATH...]
 #######################################
 main() {
   (( $# >= 1 )) || { usage >&2; exit 2; }
   case "$1" in -h|--help) usage; exit 0 ;; esac
-  # A leading -- ends option parsing, so patterns like -h stay searchable.
-  [[ "$1" == "--" ]] && shift
-  (( $# >= 1 )) || { usage >&2; exit 2; }
 
+  local opt
+  while getopts ":iFwvUC:A:B:j-:" opt; do
+    case "$opt" in
+      i) RG_FLAGS+=( -i ) ;;
+      F) RG_FLAGS+=( -F ) ;;
+      w) RG_FLAGS+=( -w ) ;;
+      v) RG_FLAGS+=( -v ) ;;
+      U) RG_FLAGS+=( -U ) ;;
+      C) require_positive_int "-C" "$OPTARG"; RG_FLAGS+=( -C "$OPTARG" ) ;;
+      A) require_positive_int "-A" "$OPTARG"; RG_FLAGS+=( -A "$OPTARG" ) ;;
+      B) require_positive_int "-B" "$OPTARG"; RG_FLAGS+=( -B "$OPTARG" ) ;;
+      j) require_positive_int "-j" "$OPTARG"; RG_FLAGS+=( -j "$OPTARG" ) ;;
+      :) die "flag -$OPTARG requires a value" ;;
+      -|?) die "invalid option -- '$OPTARG'. Try '$PROG --help' for more information." ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+
+  (( $# >= 1 )) || { usage >&2; exit 2; }
   local pattern="$1"; shift
   local -a given_paths=( "$@" )
 
