@@ -200,9 +200,9 @@ main() {
   rc=$?
   assert_denied "case 8c: explicit disallowed type denied" "$err" "$rc"
 
-  # Case 9: an explicit allowed file is still searched. rg prints only the
-  # matched line (no path prefix) for a single explicit file, so assert on
-  # the token, not the filename.
+  # Case 9: an explicit allowed file is still searched. rg prints the matched
+  # line with its number (no path prefix) for a single explicit file, so assert
+  # on the token, not the filename.
   local ok_out ok_rc
   ok_out="$(sg "$CANARY" "$APPROVED/data.json" 2>/dev/null)"
   ok_rc=$?

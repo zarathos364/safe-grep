@@ -286,7 +286,7 @@ run_search() {
   for exclude_glob in "${SECRET_EXCLUDES[@]}"; do   # secret baseline (last, wins)
     args+=( --glob "$(normalize_glob "$exclude_glob")" )
   done
-  args+=( --max-count "$MAX_COUNT" --max-columns "$MAX_COLUMNS" )
+  args+=( --line-number --max-count "$MAX_COUNT" --max-columns "$MAX_COLUMNS" )
   args+=( -e "$pattern" )                           # -e keeps -uu-style inert
   args+=( "${paths[@]}" )
 
